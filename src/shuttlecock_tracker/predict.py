@@ -1,20 +1,18 @@
-"""
-Dự đoán và trực quan hóa đường bay quả cầu lông trên video thực tế.
-    python src/shuttlecock_tracker/predict.py
-hoặc:
-    python src/shuttlecock_tracker/predict.py --video Dataset/Test/match1/video/1_05_02.mp4 --weights weights/shuttlecock_unet.pth
+"""Run pretrained TrackNet models on a video and export coordinates and an overlay.
+
+Chạy thử: src\shuttlecock_tracker\predict.py --video "Dataset\Test\match1\video\1_05_02.mp4"
 """
 import argparse
+import csv
 from collections import deque
 import os
 from pathlib import Path
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import pandas as pd
 import torch
 from tqdm import tqdm
 
@@ -22,298 +20,864 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.shuttlecock_tracker.model import ShuttlecockTrackerNet
+from src.shuttlecock_tracker.tracknet_v3 import AttentionTrackNet, TrackNet
+
+RESOLUTIONS = {
+    256: (256, 144),
+    384: (384, 216),
+    512: (512, 288),
+}
+DEFAULT_THRESHOLDS = {256: 0.15, 384: 0.5, 512: 0.5}
+DEFAULT_WEIGHTS = {
+    "tracknetv3": Path("weights/tracknetv3/ckpts/TrackNet_best.pt"),
+    "attention": Path("weights/tracknetv3_attention/model_best.pt"),
+}
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Badminton Shuttlecock Tracker - Video Prediction")
+    parser = argparse.ArgumentParser(
+        description="Pretrained badminton shuttlecock tracking"
+    )
     parser.add_argument(
         "--video",
-        type=str,
-        default="Dataset/Test/match1/video/1_05_02.mp4",
-        help="Đường dẫn đến file video mp4 cần dự đoán"
+        type=Path,
+        default=Path("Dataset/Test/match1/video/1_05_02.mp4"),
+        help="Input video path"
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("tracknetv3", "attention"),
+        default="tracknetv3",
+        help="Pretrained shuttlecock heatmap model"
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("auto", "openvino", "torch"),
+        default="auto",
+        help="Inference runtime; auto prefers OpenVINO when installed"
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "CPU", "GPU"),
+        default="auto",
+        help="OpenVINO device; auto selects CPU (GPU may be slower for this model)"
     )
     parser.add_argument(
         "--weights",
-        type=str,
-        default="weights/shuttlecock_unet.pth",
-        help="Đường dẫn file trọng số đã huấn luyện (.pth)"
+        type=Path,
+        default=None,
+        help="Checkpoint path; defaults to the selected backend's checkpoint"
     )
     parser.add_argument(
         "--output_dir",
-        type=str,
-        default="output",
-        help="Thư mục lưu video kết quả và file CSV"
+        type=Path,
+        default=Path("output"),
+        help="Directory for the tracked video and coordinate CSV"
     )
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.45,
-        help="Ngưỡng xác suất heatmap (0.0 đến 1.0) để kết luận có quả cầu"
+        default=None,
+        help="Minimum heatmap probability; defaults to a resolution-specific value"
+    )
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        choices=tuple(RESOLUTIONS),
+        default=None,
+        help="Model input width (default 512)"
     )
     parser.add_argument(
         "--tail_length",
         type=int,
         default=10,
-        help="Độ dài vệt đuôi quỹ đạo quả cầu (số frame)"
+        help="Number of recent detections shown in the trajectory"
     )
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=4,
-        help="Batch size khi suy luận AI (4 hoặc 8 tối ưu cho CPU)"
+        default=None,
+        help="Number of frame windows per inference batch (default: 1)"
+    )
+    parser.add_argument(
+        "--background_samples",
+        type=int,
+        default=64,
+        help="Number of frames sampled for TrackNetV3's median background"
     )
     parser.add_argument(
         "--max_frames",
         type=int,
         default=None,
-        help="Giới hạn số frame đầu tiên để test nhanh (để trống nếu muốn chạy hết video)"
+        help="Process only the first N video frames"
+    )
+    parser.add_argument(
+        "--max_interp_gap",
+        type=int,
+        default=12,
+        help="Maximum consecutive missing frames to interpolate (0 disables interpolation)"
+    )
+    parser.add_argument(
+        "--smooth_window",
+        type=int,
+        default=5,
+        help="Odd smoothing window size over visible trajectory segments (1 disables smoothing)"
     )
     return parser.parse_args()
 
 
-def load_model(weights_path: Path, device: torch.device) -> ShuttlecockTrackerNet:
-    """Khởi tạo mô hình và nạp trọng số checkpoint."""
-    model = ShuttlecockTrackerNet(in_channels=9, out_channels=3)
-    if not weights_path.exists():
-        raise FileNotFoundError(f"Không tìm thấy file trọng số tại: {weights_path}")
+def _load_tracker(backend: str, weights_path: Path):
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {weights_path}")
+    checkpoint = torch.load(
+        str(weights_path),
+        map_location="cpu",
+        weights_only=True
+    )
 
-    print(f"--> Đang nạp trọng số từ: {weights_path}")
-    checkpoint = torch.load(str(weights_path), map_location=device)
-    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-        model.load_state_dict(checkpoint["model_state_dict"])
-        epoch = checkpoint.get("epoch", "N/A")
-        f1 = checkpoint.get("f1", "N/A")
-        print(f"    [+] Trọng số nạp thành công! (Epoch: {epoch} | Val F1: {f1})")
-    else:
-        model.load_state_dict(checkpoint)
-        print("    [+] Trọng số nạp thành công!")
+    if backend == "tracknetv3":
+        metadata = checkpoint.get("param_dict", {})
+        seq_len = int(metadata.get("seq_len", 8))
+        bg_mode = metadata.get("bg_mode", "")
+        if bg_mode not in ("", "concat", "subtract", "subtract_concat"):
+            raise ValueError(f"Unsupported TrackNetV3 background mode: {bg_mode}")
+        extra_channels = 3 if bg_mode == "concat" else 0
+        if bg_mode == "subtract_concat":
+            input_channels = seq_len * 4
+        elif bg_mode == "subtract":
+            input_channels = seq_len
+        else:
+            input_channels = seq_len * 3 + extra_channels
+        model = TrackNet(input_channels, seq_len)
+        state = checkpoint.get("model")
+        if state is None:
+            raise ValueError("TrackNetV3 checkpoint has no 'model' state dict")
+        model.load_state_dict(state, strict=True)
+        return model.eval(), seq_len, bg_mode, "rgb"
 
-    model.to(device)
-    model.eval()
-    return model
+    if backend == "attention":
+        metadata = checkpoint.get("param_dict", {})
+        seq_len = int(metadata.get("num_frame", 3))
+        if metadata.get("input_type", "2d") != "2d":
+            raise ValueError("Only 2D Attention TrackNet checkpoints are supported")
+        model = AttentionTrackNet(in_dim=seq_len * 3, out_dim=seq_len)
+        state = checkpoint.get("model_state_dict")
+        if state is None:
+            raise ValueError("Attention checkpoint has no model_state_dict")
+        model.load_state_dict(state, strict=True)
+        return model.eval(), seq_len, "", "bgr"
 
-
-def extract_coordinates(heatmap: np.ndarray, threshold: float = 0.45) -> Tuple[int, float, float, float]:
-    """Tìm điểm cực đại (Peak) trên heatmap xác suất."""
-    max_val = float(np.max(heatmap))
-    if max_val < threshold:
-        return 0, 0.0, 0.0, max_val
-
-    y, x = np.unravel_index(np.argmax(heatmap), heatmap.shape)
-    return 1, float(x), float(y), max_val
-
-
-def draw_hud_panel(frame: np.ndarray, text_lines: List[Tuple[str, Tuple[int, int, int]]]):
-    """Vẽ bảng dashboard thông số bán trong suốt ở góc màn hình."""
-    panel_w = 340
-    panel_h = 24 + len(text_lines) * 26
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (15, 15), (15 + panel_w, 15 + panel_h), (25, 25, 25), -1)
-    cv2.addWeighted(overlay, 0.70, frame, 0.30, 0, frame)
-    cv2.rectangle(frame, (15, 15), (15 + panel_w, 15 + panel_h), (0, 230, 115), 2)
-
-    for i, (text, color) in enumerate(text_lines):
-        y_pos = 40 + i * 26
-        cv2.putText(frame, text, (28, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.58, color, 2, cv2.LINE_AA)
+    raise ValueError(f"Unsupported pretrained backend: {backend}")
 
 
-def run_prediction(args):
-    # Tối ưu hóa số luồng CPU cho PyTorch nếu chạy trên CPU
-    if not torch.cuda.is_available():
-        threads = min(8, os.cpu_count() or 4)
-        torch.set_num_threads(threads)
-
-    video_path = Path(args.video)
-    weights_path = Path(args.weights)
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if not video_path.exists():
-        raise FileNotFoundError(f"Không tìm thấy video tại: {video_path}")
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"--> Thiết bị sử dụng: {device.type.upper()}")
-
-    # 1. Nạp Model
-    model = load_model(weights_path, device)
-
-    # 2. Mở Video & Đọc thông số
+def _estimate_background(
+    video_path: Path,
+    frame_count: int,
+    max_samples: int,
+    input_width: int,
+    input_height: int
+) -> np.ndarray:
+    sample_count = min(max_samples, frame_count) if frame_count > 0 else max_samples
+    if sample_count < 1:
+        raise ValueError("background_samples must be at least 1")
     cap = cv2.VideoCapture(str(video_path))
-    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
-    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not reopen video for background estimation: {video_path}")
+
+    samples = []
+    try:
+        if frame_count > 0:
+            indices = np.linspace(0, frame_count - 1, sample_count, dtype=np.int64)
+        else:
+            indices = np.arange(sample_count, dtype=np.int64)
+        for index in indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            samples.append(
+                cv2.resize(
+                    rgb,
+                    (input_width, input_height),
+                    interpolation=cv2.INTER_LINEAR
+                )
+            )
+    finally:
+        cap.release()
+
+    if not samples:
+        raise RuntimeError(f"Could not sample frames for the background: {video_path}")
+    return np.median(np.stack(samples), axis=0).astype(np.uint8)
+
+
+def _resize_frame(
+    frame: np.ndarray,
+    channel_order: str,
+    input_width: int,
+    input_height: int
+) -> np.ndarray:
+    if channel_order == "rgb":
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    return cv2.resize(
+        frame,
+        (input_width, input_height),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+
+def draw_hud_panel(
+    frame: np.ndarray,
+    text_lines: List[Tuple[str, Tuple[int, int, int]]]
+) -> None:
+    panel_width = 340
+    panel_height = 24 + len(text_lines) * 26
+    overlay = frame.copy()
+    cv2.rectangle(
+        overlay,
+        (15, 15),
+        (15 + panel_width, 15 + panel_height),
+        (25, 25, 25),
+        -1
+    )
+    cv2.addWeighted(overlay, 0.70, frame, 0.30, 0, frame)
+    cv2.rectangle(
+        frame,
+        (15, 15),
+        (15 + panel_width, 15 + panel_height),
+        (0, 230, 115),
+        2
+    )
+    for index, (text, color) in enumerate(text_lines):
+        cv2.putText(
+            frame,
+            text,
+            (28, 40 + index * 26),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            color,
+            2,
+            cv2.LINE_AA
+        )
+
+
+def _make_model_input(
+    frames: list,
+    backend: str,
+    bg_mode: str,
+    background: Optional[np.ndarray]
+) -> np.ndarray:
+    if backend == "attention":
+        channels = [frame.transpose(2, 0, 1) for frame in frames]
+        return np.ascontiguousarray(
+            np.concatenate(channels, axis=0),
+            dtype=np.float32
+        ) / 255.0
+
+    frame_chw = [frame.transpose(2, 0, 1) for frame in frames]
+    if bg_mode == "concat":
+        if background is None:
+            raise RuntimeError("TrackNetV3 concat mode requires a median background")
+        channels = [background.transpose(2, 0, 1)] + frame_chw
+    elif bg_mode == "subtract":
+        if background is None:
+            raise RuntimeError("TrackNetV3 subtract mode requires a median background")
+        channels = [
+            np.sum(np.abs(frame.astype(np.int16) - background.astype(np.int16)), axis=2)[
+                None, ...
+            ].astype(np.uint8)
+            for frame in frames
+        ]
+    elif bg_mode == "subtract_concat":
+        if background is None:
+            raise RuntimeError("TrackNetV3 subtract_concat mode requires a median background")
+        channels = []
+        for frame, rgb_chw in zip(frames, frame_chw):
+            difference = np.sum(
+                np.abs(frame.astype(np.int16) - background.astype(np.int16)),
+                axis=2
+            ).astype(np.uint8)
+            channels.extend((rgb_chw, difference[None, ...]))
+    else:
+        channels = frame_chw
+
+    return np.ascontiguousarray(
+        np.concatenate(channels, axis=0),
+        dtype=np.float32
+    ) / 255.0
+
+
+class InferenceEngine:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        weights_path: Path,
+        backend: str,
+        input_channels: int,
+        engine: str,
+        device_preference: str,
+        input_width: int,
+        input_height: int
+    ):
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if engine == "auto":
+            try:
+                import openvino  # noqa: F401
+                engine = "openvino"
+            except ImportError:
+                engine = "torch"
+        self.name = engine
+        self.compiled = None
+        self.request = None
+        self.model = model
+
+        if engine == "openvino":
+            try:
+                import openvino as ov
+            except ImportError as exc:
+                raise RuntimeError(
+                    "OpenVINO is not installed. Install it with "
+                    "'python -m pip install openvino' or use --engine torch."
+                ) from exc
+
+            core = ov.Core()
+            checkpoint_stat = weights_path.stat()
+            cache_path = (
+                PROJECT_ROOT
+                / "weights"
+                / ".openvino_cache"
+                / (
+                    f"{backend}_{weights_path.stem}_{checkpoint_stat.st_size}_"
+                    f"{checkpoint_stat.st_mtime_ns}_{input_channels}ch_"
+                    f"{input_width}x{input_height}.xml"
+                )
+            )
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            if cache_path.is_file():
+                ov_model = core.read_model(str(cache_path))
+            else:
+                example = torch.zeros(
+                    1,
+                    input_channels,
+                    input_height,
+                    input_width
+                )
+                ov_model = ov.convert_model(model, example_input=example)
+                ov.save_model(ov_model, str(cache_path))
+
+            if device_preference == "GPU":
+                if "GPU" not in core.available_devices:
+                    raise RuntimeError("OpenVINO GPU was requested but is unavailable")
+                self.device = "GPU"
+            else:
+                self.device = "CPU"
+            self.compiled = core.compile_model(ov_model, self.device)
+            self.request = self.compiled.create_infer_request()
+            print(f"--> OpenVINO device: {self.device}")
+        elif engine == "torch":
+            if device_preference != "auto":
+                raise ValueError("--device is only supported with the OpenVINO engine")
+            if self.device.type == "cpu":
+                torch.set_num_threads(min(8, os.cpu_count() or 4))
+            self.model = model.to(self.device).eval()
+            if self.device.type == "cuda":
+                self.model.to(memory_format=torch.channels_last)
+            print(f"--> PyTorch device: {self.device.type.upper()}")
+        else:
+            raise ValueError(f"Unsupported inference engine: {engine}")
+
+    def predict(self, batch: np.ndarray) -> np.ndarray:
+        if self.name == "openvino":
+            result = self.request.infer({self.compiled.input(0): batch})
+            return np.asarray(result[self.compiled.output(0)])
+
+        tensor = torch.from_numpy(batch).to(self.device)
+        if self.device.type == "cuda":
+            tensor = tensor.to(memory_format=torch.channels_last)
+            with torch.inference_mode(), torch.autocast(
+                device_type="cuda",
+                dtype=torch.float16
+            ):
+                return self.model(tensor).float().cpu().numpy()
+        with torch.inference_mode():
+            return self.model(tensor).cpu().numpy()
+
+
+def _draw_trajectory(
+    frame: np.ndarray,
+    point: Optional[Tuple[int, int]],
+    trajectory: deque
+) -> None:
+    trajectory.append(point)
+    points = list(trajectory)
+    for index in range(1, len(points)):
+        if points[index - 1] is None or points[index] is None:
+            continue
+        alpha = (index + 1) / len(points)
+        thickness = max(2, int(6 * alpha))
+        color = (
+            int(20 * (1 - alpha)),
+            int(255 * (1 - alpha) + 230 * alpha),
+            int(80 * (1 - alpha) + 255 * alpha)
+        )
+        cv2.line(frame, points[index - 1], points[index], color, thickness)
+
+
+def _smooth_segment_coords(coords: np.ndarray, window: int) -> np.ndarray:
+    """Làm mượt chuỗi tọa độ liên tục bằng trọng số tam giác, giữ nguyên độ dài."""
+    if window <= 1 or len(coords) < 3:
+        return coords
+    effective_window = min(window, len(coords))
+    if effective_window % 2 == 0:
+        effective_window -= 1
+    if effective_window <= 1:
+        return coords
+
+    half = effective_window // 2
+    weights = np.concatenate([
+        np.arange(1, half + 2, dtype=np.float64),
+        np.arange(half, 0, -1, dtype=np.float64),
+    ])
+    weights /= weights.sum()
+    padded = np.pad(coords, ((half, half), (0, 0)), mode="edge")
+    smoothed = np.empty_like(coords, dtype=np.float64)
+    for axis in range(coords.shape[1]):
+        smoothed[:, axis] = np.convolve(padded[:, axis], weights, mode="valid")
+    return smoothed
+
+
+def postprocess_trajectory(
+    records: Sequence[Dict[str, Any]],
+    max_interp_gap: int = 12,
+    smooth_window: int = 5,
+    max_jump_px: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Nội suy các đoạn mất cầu ngắn và làm mượt quỹ đạo theo từng đoạn liên tục.
+
+    Args:
+        records: Danh sách dict chứa ít nhất Frame, Visibility, X, Y.
+        max_interp_gap: Số frame mất cầu liên tiếp tối đa được phép nội suy (0 để tắt).
+        smooth_window: Kích thước cửa sổ làm mượt lẻ (>= 1; 1 để tắt làm mượt).
+        max_jump_px: Nếu đặt (> 0), loại các điểm nhiễu nhảy vọt bất thường so với 2 lân cận.
+    """
+    if max_interp_gap < 0:
+        raise ValueError("max_interp_gap phải >= 0")
+    if smooth_window < 1 or (smooth_window > 1 and smooth_window % 2 == 0):
+        raise ValueError("smooth_window phải là số nguyên dương lẻ (hoặc 1 để tắt)")
+    if max_jump_px is not None and max_jump_px <= 0:
+        raise ValueError("max_jump_px phải > 0")
+
+    processed: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(records):
+        vis = int(rec.get("Visibility", 0))
+        processed.append({
+            "Frame": int(rec.get("Frame", idx)),
+            "Visibility": vis,
+            "X": float(rec.get("X", 0.0)) if vis else 0.0,
+            "Y": float(rec.get("Y", 0.0)) if vis else 0.0,
+            "Confidence": float(rec.get("Confidence", 1.0 if vis else 0.0)),
+            "Interpolated": bool(rec.get("Interpolated", False)),
+        })
+
+    n = len(processed)
+    if n == 0:
+        return processed
+
+    # 1. Lọc điểm ngoại lai đơn lẻ nhảy quá xa cả 2 phía
+    if max_jump_px is not None and n >= 3:
+        drop_indices = []
+        for idx in range(1, n - 1):
+            if not (processed[idx - 1]["Visibility"] and processed[idx]["Visibility"] and processed[idx + 1]["Visibility"]):
+                continue
+            p_prev = np.array([processed[idx - 1]["X"], processed[idx - 1]["Y"]])
+            p_curr = np.array([processed[idx]["X"], processed[idx]["Y"]])
+            p_next = np.array([processed[idx + 1]["X"], processed[idx + 1]["Y"]])
+            if (
+                np.linalg.norm(p_curr - p_prev) > max_jump_px
+                and np.linalg.norm(p_curr - p_next) > max_jump_px
+                and np.linalg.norm(p_next - p_prev) <= max_jump_px
+            ):
+                drop_indices.append(idx)
+        for idx in drop_indices:
+            processed[idx]["Visibility"] = 0
+            processed[idx]["X"] = 0.0
+            processed[idx]["Y"] = 0.0
+
+    # 2. Nội suy tuyến tính cho các khoảng mất cầu <= max_interp_gap
+    if max_interp_gap > 0:
+        visible_indices = [i for i, item in enumerate(processed) if item["Visibility"] == 1]
+        for left_pos, right_pos in zip(visible_indices, visible_indices[1:]):
+            gap = right_pos - left_pos - 1
+            if 0 < gap <= max_interp_gap:
+                x1, y1 = processed[left_pos]["X"], processed[left_pos]["Y"]
+                x2, y2 = processed[right_pos]["X"], processed[right_pos]["Y"]
+                for step in range(1, gap + 1):
+                    ratio = step / (gap + 1)
+                    target = processed[left_pos + step]
+                    target["Visibility"] = 1
+                    target["X"] = x1 + (x2 - x1) * ratio
+                    target["Y"] = y1 + (y2 - y1) * ratio
+                    target["Interpolated"] = True
+
+    # 3. Làm mượt từng đoạn liên tục có cầu (Visibility == 1)
+    if smooth_window > 1:
+        seg_start: Optional[int] = None
+        for idx in range(n + 1):
+            is_vis = idx < n and processed[idx]["Visibility"] == 1
+            if is_vis and seg_start is None:
+                seg_start = idx
+            elif not is_vis and seg_start is not None:
+                seg_len = idx - seg_start
+                if seg_len >= 3:
+                    coords = np.array(
+                        [[processed[k]["X"], processed[k]["Y"]] for k in range(seg_start, idx)],
+                        dtype=np.float64,
+                    )
+                    smoothed = _smooth_segment_coords(coords, smooth_window)
+                    for offset, k in enumerate(range(seg_start, idx)):
+                        processed[k]["X"] = float(smoothed[offset, 0])
+                        processed[k]["Y"] = float(smoothed[offset, 1])
+                seg_start = None
+
+    for item in processed:
+        if item["Visibility"] == 1:
+            item["X"] = int(round(item["X"]))
+            item["Y"] = int(round(item["Y"]))
+        else:
+            item["X"] = 0
+            item["Y"] = 0
+    return processed
+
+
+def _render_tracked_video(
+    video_path: Path,
+    output_video: Path,
+    trajectory_records: Sequence[Dict[str, Any]],
+    width: int,
+    height: int,
+    fps: float,
+    tail_length: int,
+) -> None:
+    """Vẽ overlay quỹ đạo cầu đã nội suy & làm mượt lên video kết quả."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not reopen video for rendering: {video_path}")
+    writer = cv2.VideoWriter(
+        str(output_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+    if not writer.isOpened():
+        cap.release()
+        raise RuntimeError(f"Could not create output video: {output_video}")
+
+    trajectory = deque(maxlen=max(1, tail_length))
+    detected_count = 0
+    interpolated_count = 0
+    total = len(trajectory_records)
+    try:
+        for idx, rec in enumerate(tqdm(trajectory_records, desc="Rendering overlay", unit="frame")):
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            point = (int(rec["X"]), int(rec["Y"])) if rec["Visibility"] == 1 else None
+            is_interp = bool(rec.get("Interpolated", False))
+            if point is not None:
+                if is_interp:
+                    interpolated_count += 1
+                    cv2.circle(frame, point, 8, (255, 200, 0), 2, cv2.LINE_AA)
+                else:
+                    detected_count += 1
+                    cv2.circle(frame, point, 9, (0, 255, 255), 2, cv2.LINE_AA)
+                    cv2.circle(frame, point, 4, (0, 0, 255), -1, cv2.LINE_AA)
+                cv2.putText(
+                    frame,
+                    f"({point[0]}, {point[1]})",
+                    (point[0] + 12, point[1] - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 200, 0) if is_interp else (0, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+            _draw_trajectory(frame, point, trajectory)
+            processed_so_far = idx + 1
+            rate = (detected_count + interpolated_count) / processed_so_far * 100.0
+            status_text = (
+                "INTERPOLATED"
+                if is_interp
+                else ("DETECTED" if point is not None else "NOT FOUND")
+            )
+            status_color = (
+                (255, 200, 0)
+                if is_interp
+                else ((0, 255, 100) if point is not None else (0, 80, 255))
+            )
+            draw_hud_panel(
+                frame,
+                [
+                    (f"Frame: {processed_so_far}/{total}", (255, 255, 255)),
+                    (f"Shuttle: {status_text}", status_color),
+                    (f"Confidence: {rec.get('Confidence', 0.0):.2f}", (0, 220, 255)),
+                    (f"Coverage Rate: {rate:.1f}%", (200, 200, 200)),
+                ],
+            )
+            writer.write(frame)
+    finally:
+        cap.release()
+        writer.release()
+
+
+def track_shuttlecock(
+    video_path: Path | str,
+    backend: str = "tracknetv3",
+    engine: str = "auto",
+    device: str = "auto",
+    weights: Optional[Path | str] = None,
+    output_dir: Optional[Path | str] = Path("output"),
+    threshold: Optional[float] = None,
+    resolution: int = 512,
+    tail_length: int = 10,
+    batch_size: Optional[int] = None,
+    background_samples: int = 64,
+    max_frames: Optional[int] = None,
+    max_interp_gap: int = 12,
+    smooth_window: int = 5,
+    max_jump_px: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Chạy dự đoán vị trí cầu trên video, sau đó nội suy frame mất cầu và làm mượt quỹ đạo.
+    Trả về danh sách dict cho từng frame; nếu output_dir khác None thì xuất thêm CSV và video overlay.
+    """
+    if threshold is not None and not 0.0 <= threshold <= 1.0:
+        raise ValueError("threshold must be between 0 and 1")
+    if max_frames is not None and max_frames < 1:
+        raise ValueError("max_frames must be greater than 0")
+    if background_samples < 1:
+        raise ValueError("background_samples must be greater than 0")
+    if batch_size is not None and batch_size < 1:
+        raise ValueError("batch_size must be greater than 0")
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"Unsupported resolution: {resolution}. Choose from {tuple(RESOLUTIONS)}")
+
+    input_width, input_height = RESOLUTIONS[resolution]
+    resolved_threshold = (
+        threshold
+        if threshold is not None
+        else DEFAULT_THRESHOLDS[resolution]
+        if backend == "tracknetv3"
+        else 0.5
+    )
+
+    video_path = Path(video_path)
+    weights_path = Path(weights) if weights is not None else DEFAULT_WEIGHTS[backend]
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+
+    model, seq_len, bg_mode, channel_order = _load_tracker(backend, weights_path)
+    input_channels = model.down_block_1.conv_1.conv.in_channels
+
+    infer_engine = InferenceEngine(
+        model,
+        weights_path,
+        backend,
+        input_channels,
+        engine,
+        device,
+        input_width,
+        input_height,
+    )
+    if infer_engine.name == "openvino" and batch_size not in (None, 1):
+        raise ValueError("OpenVINO currently uses a static batch size of 1")
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    max_frames = args.max_frames if args.max_frames else total_frames
-    print(f"--> Đang xử lý video: {video_path.name}")
-    print(f"    - Độ phân giải: {orig_w}x{orig_h} | FPS: {fps:.1f} | Tổng số frame cần xử lý: {max_frames}")
-
-    # GIAI ĐOẠN 1: Đọc tuần tự các frame ở kích thước chuẩn (512, 288) dạng uint8 (tiết kiệm RAM)
-    print("\n[Bước 1/3] Đọc và tiền xử lý khung hình...")
-    input_w, input_h = 512, 288
-    resized_frames_uint8 = []
-
-    frame_count = 0
-    pbar_read = tqdm(total=max_frames, desc="  - Đang đọc video", unit="frame")
-    while frame_count < max_frames:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (input_w, input_h), interpolation=cv2.INTER_LINEAR)
-        resized_frames_uint8.append(resized)
-        frame_count += 1
-        pbar_read.update(1)
-    pbar_read.close()
-
-    n_frames = len(resized_frames_uint8)
-    if n_frames == 0:
+    frame_limit = min(max_frames, total_frames) if max_frames and total_frames else (
+        max_frames or total_frames or None
+    )
+    if width < 1 or height < 1:
         cap.release()
-        print("Lỗi: Không đọc được khung hình nào từ video!")
-        return
+        raise RuntimeError(f"Invalid video dimensions: {width}x{height}")
 
-    # GIAI ĐOẠN 2: Suy luận qua AI Model (Triplets)
-    print(f"\n[Bước 2/3] Suy luận AI nhận diện quả cầu lông ({n_frames} frames)...")
-    scale_x = float(orig_w) / float(input_w)
-    scale_y = float(orig_h) / float(input_h)
-
-    predictions = []
-    batch_size = max(1, args.batch_size)
-    start_infer_time = time.time()
-
-    pbar_infer = tqdm(total=n_frames, desc="  - AI Inferencing", unit="frame")
-    with torch.no_grad():
-        for start_idx in range(0, n_frames, batch_size):
-            end_idx = min(start_idx + batch_size, n_frames)
-            batch_triplets = []
-
-            for i in range(start_idx, end_idx):
-                idx_prev = max(0, i - 1)
-                idx_curr = i
-                idx_next = min(n_frames - 1, i + 1)
-
-                f0 = resized_frames_uint8[idx_prev].astype(np.float32) / 255.0
-                f1 = resized_frames_uint8[idx_curr].astype(np.float32) / 255.0
-                f2 = resized_frames_uint8[idx_next].astype(np.float32) / 255.0
-
-                triplet = np.concatenate([f0, f1, f2], axis=2).transpose(2, 0, 1)
-                batch_triplets.append(triplet)
-
-            batch_tensor = torch.from_numpy(np.stack(batch_triplets, axis=0)).to(device)
-            outputs = model(batch_tensor, return_logits=False)
-            outputs_np = outputs.cpu().numpy()
-
-            for b in range(outputs_np.shape[0]):
-                hm_curr = outputs_np[b, 1]  # Frame hiện tại ở giữa
-                vis, px, py, conf = extract_coordinates(hm_curr, threshold=args.threshold)
-
-                if vis == 1:
-                    orig_x = px * scale_x
-                    orig_y = py * scale_y
-                else:
-                    orig_x, orig_y = 0.0, 0.0
-
-                predictions.append((vis, orig_x, orig_y, conf))
-
-            pbar_infer.update(end_idx - start_idx)
-
-    pbar_infer.close()
-    del resized_frames_uint8
-
-    infer_elapsed = time.time() - start_infer_time
-    infer_fps = n_frames / infer_elapsed if infer_elapsed > 0 else 0
-    print(f"    [+] Thời gian suy luận: {infer_elapsed:.2f}s (~{infer_fps:.1f} FPS)")
-
-    # Lưu file CSV kết quả
-    csv_filename = output_dir / f"{video_path.stem}_ball_predict.csv"
-    csv_data = []
-    for f_idx, (vis, x, y, conf) in enumerate(predictions):
-        csv_data.append({
-            "Frame": f_idx,
-            "Visibility": vis,
-            "X": int(round(x)) if vis == 1 else 0,
-            "Y": int(round(y)) if vis == 1 else 0
-        })
-    df_pred = pd.DataFrame(csv_data)
-    df_pred.to_csv(csv_filename, index=False)
-    print(f"    [+] Đã lưu file tọa độ CSV: {csv_filename}")
-
-    # GIAI ĐOẠN 3: Xuất video có vẽ quỹ đạo cầu
-    print(f"\n[Bước 3/3] Xuất video vẽ quỹ đạo đường cầu...")
-    out_video_filename = output_dir / f"{video_path.stem}_tracked.mp4"
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(out_video_filename), fourcc, fps, (orig_w, orig_h))
-
-    # Tua lại video từ frame 0
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-    trajectory_queue = deque(maxlen=args.tail_length)
-
-    detected_count = sum(p[0] for p in predictions)
-    detect_rate = (detected_count / n_frames) * 100 if n_frames > 0 else 0
-
-    pbar_render = tqdm(total=n_frames, desc="  - Render Video", unit="frame")
-    for frame_idx in range(n_frames):
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        vis, x, y, conf = predictions[frame_idx]
-
-        if vis == 1:
-            trajectory_queue.append((int(x), int(y)))
-        else:
-            trajectory_queue.append(None)
-
-        # Vẽ vệt đuôi quỹ đạo
-        pts = list(trajectory_queue)
-        for j in range(1, len(pts)):
-            if pts[j - 1] is None or pts[j] is None:
-                continue
-            alpha = (j + 1) / len(pts)
-            thickness = max(2, int(6 * alpha))
-            # Màu chuyển sắc từ xanh lá neon sang vàng rực rỡ
-            color = (
-                int(20 * (1 - alpha) + 0 * alpha),
-                int(255 * (1 - alpha) + 230 * alpha),
-                int(80 * (1 - alpha) + 255 * alpha)
+    background = None
+    if backend == "tracknetv3" and bg_mode in ("concat", "subtract", "subtract_concat"):
+        print(f"--> Estimating median background from up to {background_samples} frames")
+        try:
+            background = _estimate_background(
+                video_path,
+                total_frames,
+                background_samples,
+                input_width,
+                input_height,
             )
-            cv2.line(frame, pts[j - 1], pts[j], color, thickness)
+        finally:
+            cap.release()
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not reopen video: {video_path}")
 
-        # Vẽ vị trí quả cầu tại frame hiện tại
-        if vis == 1:
-            cx, cy = int(x), int(y)
-            cv2.circle(frame, (cx, cy), 9, (0, 255, 255), 2, cv2.LINE_AA)
-            cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1, cv2.LINE_AA)
-            coord_str = f"({cx}, {cy})"
-            cv2.putText(frame, coord_str, (cx + 12, cy - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2, cv2.LINE_AA)
+    if batch_size is not None:
+        resolved_batch_size = batch_size
+    elif infer_engine.name == "openvino":
+        resolved_batch_size = 1
+    else:
+        resolved_batch_size = (
+            4
+            if isinstance(infer_engine.device, torch.device)
+            and infer_engine.device.type == "cuda"
+            else 1
+        )
 
-        # Bảng HUD hiển thị
-        hud_info = [
-            (f"Frame: {frame_idx + 1}/{n_frames}", (255, 255, 255)),
-            (f"Shuttle: {'DETECTED' if vis == 1 else 'NOT FOUND'}",
-             (0, 255, 100) if vis == 1 else (0, 80, 255)),
-            (f"Confidence: {conf:.2f}", (0, 220, 255)),
-            (f"Detection Rate: {detect_rate:.1f}%", (200, 200, 200))
-        ]
-        draw_hud_panel(frame, hud_info)
+    raw_records: List[Dict[str, Any]] = []
+    frames_read = 0
+    raw_detected = 0
+    started = time.perf_counter()
+    progress = tqdm(total=frame_limit, desc="TrackNet inference", unit="frame")
 
-        writer.write(frame)
-        pbar_render.update(1)
+    def read_window():
+        nonlocal frames_read
+        frames = []
+        for _ in range(seq_len):
+            if frame_limit is not None and frames_read >= frame_limit:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            frames_read += 1
+            frames.append(_resize_frame(frame, channel_order, input_width, input_height))
+        if not frames:
+            return None
+        valid_count = len(frames)
+        while len(frames) < seq_len:
+            frames.append(frames[-1])
+        return frames, valid_count
 
-    pbar_render.close()
-    cap.release()
-    writer.release()
+    try:
+        while True:
+            windows = []
+            for _ in range(resolved_batch_size):
+                window = read_window()
+                if window is None:
+                    break
+                windows.append(window)
+            if not windows:
+                break
 
-    print("\n" + "=" * 65)
-    print(" DỰ ĐOÁN VÀ TRỰC QUAN HÓA THÀNH CÔNG!")
-    print(f"  - File Video: {out_video_filename}")
-    print(f"  - File CSV:   {csv_filename}")
-    print(f"  - Tổng frame: {n_frames} | Số frame phát hiện cầu: {detected_count} ({detect_rate:.1f}%)")
-    print("=" * 65)
+            model_inputs = [
+                _make_model_input(frames, backend, bg_mode, background)
+                for frames, _ in windows
+            ]
+            predictions = infer_engine.predict(np.stack(model_inputs))
+
+            for window_index, (_, valid_count) in enumerate(windows):
+                for frame_index in range(valid_count):
+                    heatmap = predictions[window_index, frame_index]
+                    confidence = float(np.max(heatmap))
+                    if confidence >= resolved_threshold:
+                        y, x = np.unravel_index(np.argmax(heatmap), heatmap.shape)
+                        x_orig = int(round(x * width / input_width))
+                        y_orig = int(round(y * height / input_height))
+                        vis = 1
+                        raw_detected += 1
+                    else:
+                        x_orig = y_orig = 0
+                        vis = 0
+                    raw_records.append({
+                        "Frame": len(raw_records),
+                        "Visibility": vis,
+                        "X": x_orig,
+                        "Y": y_orig,
+                        "Confidence": confidence,
+                        "Interpolated": False,
+                    })
+                    progress.update(1)
+        if not raw_records:
+            raise RuntimeError(f"Video has no readable frames: {video_path}")
+    finally:
+        progress.close()
+        cap.release()
+
+    final_records = postprocess_trajectory(
+        raw_records,
+        max_interp_gap=max_interp_gap,
+        smooth_window=smooth_window,
+        max_jump_px=max_jump_px,
+    )
+
+    if output_dir is not None:
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        csv_path = out_path / f"{video_path.stem}_ball_predict.csv"
+        output_video = out_path / f"{video_path.stem}_tracked.mp4"
+        with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
+            csv_writer = csv.DictWriter(
+                csv_file,
+                fieldnames=("Frame", "Visibility", "X", "Y"),
+            )
+            csv_writer.writeheader()
+            for item in final_records:
+                csv_writer.writerow({
+                    "Frame": item["Frame"],
+                    "Visibility": item["Visibility"],
+                    "X": item["X"],
+                    "Y": item["Y"],
+                })
+        _render_tracked_video(
+            video_path,
+            output_video,
+            final_records,
+            width,
+            height,
+            fps,
+            tail_length,
+        )
+
+    processed = len(final_records)
+    final_visible = sum(1 for item in final_records if item["Visibility"] == 1)
+    elapsed = time.perf_counter() - started
+    print(
+        f"\nBackend: {backend} | Runtime: {infer_engine.name} | "
+        f"Resolution: {resolution} | Threshold: {resolved_threshold:.2f}"
+    )
+    print(
+        f"Processed {processed} frames, raw detected {raw_detected} "
+        f"({raw_detected / processed * 100.0:.1f}%), after interpolation "
+        f"{final_visible} ({final_visible / processed * 100.0:.1f}%)."
+    )
+    print(f"Elapsed: {elapsed:.2f}s ({processed / elapsed:.2f} end-to-end FPS)")
+    if output_dir is not None:
+        print(f"Tracked video: {Path(output_dir) / f'{video_path.stem}_tracked.mp4'}")
+        print(f"Coordinates: {Path(output_dir) / f'{video_path.stem}_ball_predict.csv'}")
+    return final_records
+
+
+def run_prediction(args) -> List[Dict[str, Any]]:
+    return track_shuttlecock(
+        video_path=args.video,
+        backend=args.backend,
+        engine=args.engine,
+        device=args.device,
+        weights=args.weights,
+        output_dir=args.output_dir,
+        threshold=args.threshold,
+        resolution=args.resolution or 512,
+        tail_length=args.tail_length,
+        batch_size=args.batch_size,
+        background_samples=args.background_samples,
+        max_frames=args.max_frames,
+        max_interp_gap=args.max_interp_gap,
+        smooth_window=args.smooth_window,
+    )
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    run_prediction(args)
+    run_prediction(parse_args())
