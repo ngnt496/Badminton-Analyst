@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -451,6 +451,7 @@ def postprocess_trajectory(
     max_interp_gap: int = 12,
     smooth_window: int = 5,
     max_jump_px: Optional[float] = None,
+    progress_callback: Optional[Callable[[int, Optional[int]], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Nội suy các đoạn mất cầu ngắn và làm mượt quỹ đạo theo từng đoạn liên tục.
@@ -647,6 +648,7 @@ def track_shuttlecock(
     max_interp_gap: int = 12,
     smooth_window: int = 5,
     max_jump_px: Optional[float] = None,
+    progress_callback: Optional[Callable[[int, Optional[int]], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Chạy dự đoán vị trí cầu trên video, sau đó nội suy frame mất cầu và làm mượt quỹ đạo.
@@ -800,6 +802,8 @@ def track_shuttlecock(
                         "Interpolated": False,
                     })
                     progress.update(1)
+            if progress_callback is not None:
+                progress_callback(len(raw_records), frame_limit)
         if not raw_records:
             raise RuntimeError(f"Video has no readable frames: {video_path}")
     finally:

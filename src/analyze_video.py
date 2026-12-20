@@ -14,8 +14,10 @@ import argparse
 from collections import deque
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -141,6 +143,45 @@ def build_player_heatmap(
     return output_path
 
 
+def _transcode_to_h264(mp4_path: Path) -> bool:
+    """Chuyển video mp4v sang H.264 (yuv420p) để phát trực tiếp trên trình duyệt web."""
+    ffmpeg_exe: Optional[str] = None
+    try:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        return False
+
+    temp_path = mp4_path.with_name(f"{mp4_path.stem}_h264_tmp.mp4")
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(mp4_path),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-an",
+        str(temp_path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode == 0 and temp_path.is_file() and temp_path.stat().st_size > 0:
+        temp_path.replace(mp4_path)
+        return True
+    if temp_path.exists():
+        temp_path.unlink(missing_ok=True)
+    return False
+
+
 def _extract_poses_and_feet(
     video_path: Path,
     pose_model_path: Path,
@@ -149,6 +190,7 @@ def _extract_poses_and_feet(
     keypoint_confidence: float,
     device: Optional[str],
     court_homography: Optional[np.ndarray],
+    progress_callback: Optional[Callable[[int, Optional[int]], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]], Dict[str, List[Tuple[float, float]]]]:
     tracker = BadmintonPlayerTracker(
         model_name=str(pose_model_path),
@@ -188,6 +230,10 @@ def _extract_poses_and_feet(
             if p2 is not None and p2.get("feet_pos"):
                 feet_positions["bottom"].append((float(p2["feet_pos"][0]), float(p2["feet_pos"][1])))
             progress.update(1)
+            if progress_callback is not None and (
+                len(pose_cues) % 5 == 0 or (total and len(pose_cues) == total)
+            ):
+                progress_callback(len(pose_cues), total)
     finally:
         progress.close()
         capture.release()
@@ -214,8 +260,13 @@ def analyze_video(
     smooth_window: int = 5,
     tail_length: int = 10,
     max_frames: Optional[int] = None,
+    progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> Dict[str, Any]:
     """Chạy toàn bộ pipeline và xuất video tổng hợp, heatmap di chuyển và JSON."""
+    def report_progress(stage_text: str, ratio: float) -> None:
+        if progress_callback is not None:
+            progress_callback(stage_text, max(0.0, min(1.0, float(ratio))))
+
     video_path = Path(video_path)
     output_dir = Path(output_dir)
     if not video_path.is_file():
@@ -227,7 +278,8 @@ def analyze_video(
     if max_frames is not None:
         total_frames = min(total_frames, max_frames)
 
-    # 1. Nhận diện sân & Homography
+    # 1. Nhận diện sân & Homography (0% -> 8%)
+    report_progress("Bước 1/4: Đang nhận diện sân & tính toán Homography...", 0.02)
     court_homography: Optional[np.ndarray] = None
     if court_detection == "auto":
         detector = CourtDetector(CourtDetectorConfig(min_confidence=court_min_confidence))
@@ -236,8 +288,19 @@ def analyze_video(
             print(f"--> Court homography: confidence={detector.confidence:.2f}")
         else:
             print(f"--> Chưa tìm được homography sân ({detector.failure_reason})")
+    report_progress("Bước 1/4: Hoàn tất nhận diện sân", 0.08)
 
-    # 2. Theo dõi cầu (TrackNet + nội suy + làm mượt)
+    # 2. Theo dõi cầu (TrackNet + nội suy + làm mượt) (8% -> 55%)
+    report_progress("Bước 2/4: Đang theo dõi cầu lông (TrackNetV3)...", 0.09)
+
+    def _on_ball_progress(done: int, total: Optional[int]) -> None:
+        denom = total or total_frames or 1
+        frac = min(1.0, done / max(1, denom))
+        report_progress(
+            f"Bước 2/4: Đang theo dõi cầu ({done}/{denom} frames)...",
+            0.09 + 0.46 * frac,
+        )
+
     ball_records = track_shuttlecock(
         video_path=video_path,
         backend=ball_backend,
@@ -248,9 +311,20 @@ def analyze_video(
         max_frames=max_frames,
         max_interp_gap=max_interp_gap,
         smooth_window=smooth_window,
+        progress_callback=_on_ball_progress,
     )
 
-    # 3. Theo dõi VĐV (lấy vị trí chân & cổ tay)
+    # 3. Theo dõi VĐV (lấy vị trí chân & cổ tay) (55% -> 80%)
+    report_progress("Bước 3/4: Đang nhận diện vị trí chân & tay VĐV...", 0.56)
+
+    def _on_pose_progress(done: int, total: Optional[int]) -> None:
+        denom = total or total_frames or 1
+        frac = min(1.0, done / max(1, denom))
+        report_progress(
+            f"Bước 3/4: Đang theo dõi VĐV ({done}/{denom} frames)...",
+            0.56 + 0.24 * frac,
+        )
+
     pose_cues, frame_players, feet_positions = _extract_poses_and_feet(
         video_path=video_path,
         pose_model_path=pose_model_path,
@@ -259,9 +333,11 @@ def analyze_video(
         keypoint_confidence=0.40,
         device=pose_device,
         court_homography=court_homography,
+        progress_callback=_on_pose_progress,
     )
 
-    # 4. Phát hiện chạm cầu + phân loại ShuttleSet + ước lượng tốc độ cầu
+    # 4. Phát hiện chạm cầu + phân loại ShuttleSet + ước lượng tốc độ cầu (80% -> 84%)
+    report_progress("Bước 3/4: Đang phân loại cú đánh (ShuttleSet) & tính tốc độ...", 0.81)
     candidates = detect_contact_candidates(ball_records, pose_cues)
     classifier = ShotClassifier(shot_weights)
     events: List[Dict[str, Any]] = []
@@ -353,18 +429,28 @@ def analyze_video(
             draw_shot_table(frame, events, current_frame=frame_idx, fps=fps)
             writer.write(frame)
             progress.update(1)
+            if frame_idx % 10 == 0 or frame_idx + 1 == render_limit:
+                report_progress(
+                    f"Bước 4/4: Đang kết xuất video ({frame_idx + 1}/{render_limit} frames)...",
+                    0.84 + 0.11 * ((frame_idx + 1) / max(1, render_limit)),
+                )
     finally:
         progress.close()
         capture.release()
         writer.release()
 
+    report_progress("Bước 4/4: Đang chuyển mã H.264 để phát trực tiếp trên web...", 0.96)
+    _transcode_to_h264(out_video)
+
     # 6. Xuất ảnh Heatmap cho video
+    report_progress("Bước 4/4: Đang tạo ảnh Heatmap di chuyển...", 0.98)
     build_player_heatmap(
         feet_positions=feet_positions,
         output_path=out_heatmap,
         court_homography=court_homography,
         reference_frame=first_frame,
     )
+    report_progress("Hoàn tất phân tích!", 1.0)
 
     report = {
         "video": str(video_path),

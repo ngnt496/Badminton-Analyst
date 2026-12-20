@@ -5,7 +5,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.analyze_video import build_player_heatmap, draw_player_foot_circle
+from src.analyze_video import _transcode_to_h264, build_player_heatmap, draw_player_foot_circle
+from src.app import build_events_table, build_shot_distribution, summarize_events
 
 
 class UnifiedAnalyzeVideoTests(unittest.TestCase):
@@ -50,6 +51,64 @@ class UnifiedAnalyzeVideoTests(unittest.TestCase):
             self.assertTrue(out_fallback.is_file())
             img_fb = cv2.imread(str(out_fallback))
             self.assertEqual(img_fb.shape, fallback_frame.shape)
+
+    def test_streamlit_dashboard_helpers(self):
+        events = [
+            {
+                "contact_frame": 30,
+                "time_seconds": 1.0,
+                "player_side": "top",
+                "player_area": 8,
+                "opponent_area": 8,
+                "landing_area": 5,
+                "speed_kmh": 140.0,
+                "shot": "smash",
+                "shot_confidence": 0.85,
+            },
+            {
+                "contact_frame": 60,
+                "time_seconds": 2.0,
+                "player_side": "bottom",
+                "player_area": 5,
+                "opponent_area": 8,
+                "landing_area": 9,
+                "speed_kmh": 80.0,
+                "shot": "clear",
+                "shot_confidence": 0.75,
+            },
+        ]
+        summary = summarize_events(events)
+        self.assertEqual(summary["total_events"], 2)
+        self.assertEqual(summary["p1_events"], 1)
+        self.assertEqual(summary["p2_events"], 1)
+        self.assertAlmostEqual(summary["max_speed_kmh"], 140.0)
+        self.assertAlmostEqual(summary["avg_speed_kmh"], 110.0)
+
+        dist = build_shot_distribution(events)
+        self.assertEqual(int(dist.loc["smash", "P1 (Sân trên)"]), 1)
+        self.assertEqual(int(dist.loc["clear", "P2 (Sân dưới)"]), 1)
+
+        table = build_events_table(events)
+        self.assertEqual(len(table), 2)
+        self.assertEqual(table.iloc[0]["Cú đánh"], "SMASH")
+        self.assertEqual(table.iloc[0]["Tốc độ (km/h)"], 140.0)
+
+    def test_transcode_to_h264_produces_browser_playable_mp4(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = Path(temp_dir) / "sample.mp4"
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (64, 64),
+            )
+            self.assertTrue(writer.isOpened())
+            for _ in range(5):
+                writer.write(np.zeros((64, 64, 3), dtype=np.uint8))
+            writer.release()
+
+            self.assertTrue(_transcode_to_h264(video_path))
+            self.assertIn(b"avc1", video_path.read_bytes())
 
 
 if __name__ == "__main__":
