@@ -2,7 +2,7 @@
 
 Tài liệu mô tả hai checkpoint nhận diện cầu đang có trong dự án, cách tiền xử
 lý, kiến trúc, tensor vào/ra và quy trình chạy dự đoán. Đây là các mạng dự đoán
-heatmap theo từng frame, không phải detector COCO tổng quát.
+heatmap theo từng frame.
 
 ## Mô hình khuyến nghị
 

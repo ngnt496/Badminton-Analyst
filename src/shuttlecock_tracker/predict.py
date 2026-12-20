@@ -1,6 +1,6 @@
 """Run pretrained TrackNet models on a video and export coordinates and an overlay.
 
-Chạy thử: src\shuttlecock_tracker\predict.py --video "Dataset\Test\match1\video\1_05_02.mp4"
+Chạy thử: .\.venv\Scripts\python.exe src\shuttlecock_tracker\predict.py --video "Dataset\Test\match1\video\1_05_02.mp4" --output_dir "output""
 """
 import argparse
 import csv
