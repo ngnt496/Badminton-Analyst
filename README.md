@@ -2,6 +2,10 @@
 
 Hệ thống phân tích video cầu lông tự động từ góc quay trận đấu: nhận diện sân & biến đổi Homography 2D, theo dõi quỹ đạo cầu lông (TrackNetV3 + nội suy + làm mượt), theo dõi vị trí chân hai vận động viên (YOLO Pose), phát hiện pha chạm cầu, phân loại cú đánh theo chuẩn ShuttleSet (6 lớp), ước lượng tốc độ cầu, xuất ảnh Heatmap di chuyển và cung cấp giao diện Web Demo bằng Streamlit.
 
+## Giao diện minh họa (Web Demo)
+
+![Badminton Match Analyst Dashboard](docs/images/dashboard_demo.jpg)
+
 ## Tính năng chính
 
 1. **Nhận diện sân & Homography (`src/pose_and_court/court_detector.py`)**
