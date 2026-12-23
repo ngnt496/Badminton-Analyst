@@ -67,6 +67,39 @@ def draw_player_foot_circle(
     )
 
 
+def draw_shuttle_contact_effect(
+    frame: np.ndarray,
+    events: Sequence[Dict[str, Any]],
+    ball_records: Sequence[Dict[str, Any]],
+    frame_idx: int,
+    effect_frames: int = 6,
+) -> None:
+    """Vẽ hiệu ứng vòng sáng nhẹ quanh cầu tại thời điểm chạm cầu."""
+    for event in events:
+        contact_frame = event.get("contact_frame")
+        if contact_frame is None:
+            continue
+        delta = frame_idx - int(contact_frame)
+        if not (0 <= delta <= effect_frames):
+            continue
+        if not (0 <= int(contact_frame) < len(ball_records)):
+            continue
+        rec = ball_records[int(contact_frame)]
+        if not rec.get("Visibility", 0):
+            continue
+
+        cx, cy = int(round(rec["X"])), int(round(rec["Y"]))
+        progress = delta / max(1, effect_frames)
+        radius = int(round(12 + 14 * progress))
+        alpha = max(0.15, 0.70 * (1.0 - progress))
+        color = COLOR_P1 if event.get("player_side") == "top" else COLOR_P2
+
+        overlay = frame.copy()
+        cv2.circle(overlay, (cx, cy), radius, color, 2, cv2.LINE_AA)
+        cv2.circle(overlay, (cx, cy), max(4, radius // 2), (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.addWeighted(overlay, alpha, frame, 1.0 - alpha, 0, frame)
+
+
 def build_player_heatmap(
     feet_positions: Dict[str, List[Tuple[float, float]]],
     output_path: Path,
@@ -424,6 +457,7 @@ def analyze_video(
                 if not is_interp:
                     cv2.circle(frame, point, 4, (0, 0, 255), -1, cv2.LINE_AA)
             _draw_trajectory(frame, point, trajectory)
+            draw_shuttle_contact_effect(frame, events, ball_records, frame_idx)
 
             # Vẽ bảng & banner sự kiện cú đánh
             draw_shot_table(frame, events, current_frame=frame_idx, fps=fps)

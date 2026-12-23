@@ -5,7 +5,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.analyze_video import _transcode_to_h264, build_player_heatmap, draw_player_foot_circle
+from src.analyze_video import (
+    _transcode_to_h264,
+    build_player_heatmap,
+    draw_player_foot_circle,
+    draw_shuttle_contact_effect,
+)
 from src.app import build_events_table, build_shot_distribution, summarize_events
 
 
@@ -109,6 +114,23 @@ class UnifiedAnalyzeVideoTests(unittest.TestCase):
 
             self.assertTrue(_transcode_to_h264(video_path))
             self.assertIn(b"avc1", video_path.read_bytes())
+
+    def test_draw_shuttle_contact_effect_draws_only_during_contact_window(self):
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        events = [{"contact_frame": 10, "player_side": "bottom"}]
+        ball_records = [{"Frame": i, "Visibility": 1, "X": 160, "Y": 90} for i in range(20)]
+
+        before = frame.copy()
+        draw_shuttle_contact_effect(before, events, ball_records, frame_idx=9)
+        self.assertEqual(np.count_nonzero(before), 0)
+
+        at_hit = frame.copy()
+        draw_shuttle_contact_effect(at_hit, events, ball_records, frame_idx=10)
+        self.assertGreater(np.count_nonzero(at_hit), 0)
+
+        after = frame.copy()
+        draw_shuttle_contact_effect(after, events, ball_records, frame_idx=18)
+        self.assertEqual(np.count_nonzero(after), 0)
 
 
 if __name__ == "__main__":

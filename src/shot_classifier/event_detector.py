@@ -182,4 +182,19 @@ def detect_contact_candidates(
             for accepted in selected
         ):
             selected.append(candidate)
-    return sorted(selected, key=lambda item: item.frame)
+    ordered = sorted(selected, key=lambda item: item.frame)
+
+    # Loại bỏ các pha bắt nhầm liên tiếp trên cùng một VĐV trong khoảng ngắn (< 18 frame)
+    deduplicated: List[ContactCandidate] = []
+    for candidate in ordered:
+        if (
+            deduplicated
+            and candidate.player_side is not None
+            and deduplicated[-1].player_side == candidate.player_side
+            and (candidate.frame - deduplicated[-1].frame) < max(min_separation_frames * 2, 18)
+        ):
+            if candidate.confidence > deduplicated[-1].confidence:
+                deduplicated[-1] = candidate
+            continue
+        deduplicated.append(candidate)
+    return deduplicated
