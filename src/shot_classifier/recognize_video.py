@@ -304,24 +304,38 @@ def _build_shuttleset_features(
         frame_shape,
     )
 
-    # Tìm điểm rơi của cầu ở cuối quỹ đạo trước pha chạm tiếp theo
+    # Tìm điểm rơi của cầu ở cuối quỹ đạo trên phần sân đối thủ trước pha chạm tiếp theo
     search_end = (
         min(len(ball_records) - 1, next_contact_frame - 1)
         if next_contact_frame is not None
         else min(len(ball_records) - 1, candidate.frame + max(10, int(round(fps * 1.5))))
     )
-    landing_point: Optional[Tuple[float, float]] = None
+    landing_area: Optional[int] = None
     for idx in range(search_end, candidate.frame, -1):
         rec = ball_records[idx]
-        if rec.get("Visibility", 0):
-            landing_point = (float(rec["X"]), float(rec["Y"]))
+        if not rec.get("Visibility", 0):
+            continue
+        candidate_area = _pixel_to_court_area(
+            (float(rec["X"]), float(rec["Y"])),
+            opponent_side,
+            court_homography,
+            frame_shape,
+        )
+        if candidate_area is not None:
+            landing_area = candidate_area
             break
-    landing_area = _pixel_to_court_area(
-        landing_point,
-        opponent_side,
-        court_homography,
-        frame_shape,
-    )
+
+    # Nếu điểm cầu bị lệch phối cảnh 3D ra ngoài biên lúc đối thủ đánh trả,
+    # dùng vị trí chân đối thủ (nằm trên mặt sân z=0) tại pha chạm tiếp theo.
+    if landing_area is None and next_contact_frame is not None:
+        next_opponent = _nearest_pose_frame(pose_records, next_contact_frame, opponent_side)
+        if next_opponent and next_opponent.get("feet_pos") is not None:
+            landing_area = _pixel_to_court_area(
+                next_opponent["feet_pos"],
+                opponent_side,
+                court_homography,
+                frame_shape,
+            )
 
     # Ước lượng độ cao tiếp xúc (1 = đánh cao/trên vai, 2 = đánh thấp/dưới vai)
     landing_height: Optional[int] = None

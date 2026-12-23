@@ -12,7 +12,11 @@ from src.shot_classifier import (
     ShotFeatures,
     encode_features,
 )
-from src.shot_classifier.recognize_video import estimate_shot_speed_kmh
+from src.shot_classifier.event_detector import ContactCandidate
+from src.shot_classifier.recognize_video import (
+    _build_shuttleset_features,
+    estimate_shot_speed_kmh,
+)
 from src.shot_classifier.shot_classifier import (
     CHECKPOINT_FORMAT_VERSION,
     FEATURE_SIZE,
@@ -222,6 +226,62 @@ class ShotClassifierTests(unittest.TestCase):
         self.assertIsNone(
             estimate_shot_speed_kmh(0, None, ball_records, None, 30.0)
         )
+
+    def test_build_shuttleset_features_resolves_landing_area_with_fallbacks(self):
+        # 100 px = 1m: sân 610x1340 px
+        homography = np.array(
+            [[0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 1.0]],
+            dtype=np.float32,
+        )
+        candidate = ContactCandidate(
+            frame=0,
+            confidence=0.8,
+            player_side="bottom",
+            hand_distance_ratio=0.3,
+            motion_change=0.5,
+        )
+        # Frame 4 rơi vào ô 8 bên sân trên (3.05m, 3.0m -> 305, 300),
+        # Frame 5 văng ra ngoài biên do parallax (y = -200 px -> -2.0m).
+        ball_records = [
+            {"Frame": 0, "Visibility": 1, "X": 305, "Y": 1000},
+            {"Frame": 1, "Visibility": 1, "X": 305, "Y": 800},
+            {"Frame": 2, "Visibility": 1, "X": 305, "Y": 600},
+            {"Frame": 3, "Visibility": 1, "X": 305, "Y": 450},
+            {"Frame": 4, "Visibility": 1, "X": 305, "Y": 300},
+            {"Frame": 5, "Visibility": 1, "X": 305, "Y": -200},
+        ]
+        pose_records = [
+            {
+                "top": {"feet_pos": [305.0, 300.0], "wrists": [], "shoulder_y": None},
+                "bottom": {"feet_pos": [305.0, 1040.0], "wrists": [[305.0, 900.0]], "shoulder_y": 950.0},
+            }
+        ] * 7
+
+        features = _build_shuttleset_features(
+            candidate=candidate,
+            next_contact_frame=6,
+            ball_records=ball_records,
+            pose_records=pose_records,
+            court_homography=homography,
+            frame_shape=(1400, 700),
+            fps=30.0,
+        )
+        self.assertEqual(features.landing_area, 8)
+
+        # Nếu mọi điểm cầu đều ngoài sân đối thủ, fallback sang chân đối thủ ở next_contact_frame
+        out_of_bounds_ball = [
+            {"Frame": i, "Visibility": 1, "X": 305, "Y": -200} for i in range(7)
+        ]
+        features_fb = _build_shuttleset_features(
+            candidate=candidate,
+            next_contact_frame=6,
+            ball_records=out_of_bounds_ball,
+            pose_records=pose_records,
+            court_homography=homography,
+            frame_shape=(1400, 700),
+            fps=30.0,
+        )
+        self.assertEqual(features_fb.landing_area, 8)
 
 
 if __name__ == "__main__":
