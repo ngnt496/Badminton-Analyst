@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
@@ -10,12 +11,16 @@ from src.shot_classifier import (
     SHOT_CLASSES,
     ShotClassifier,
     ShotFeatures,
+    ShotPrediction,
     encode_features,
 )
 from src.shot_classifier.event_detector import ContactCandidate
 from src.shot_classifier.recognize_video import (
     _build_shuttleset_features,
+    estimate_camera_pose_from_homography,
     estimate_shot_speed_kmh,
+    project_pixel_at_height,
+    refine_shot_prediction,
 )
 from src.shot_classifier.shot_classifier import (
     CHECKPOINT_FORMAT_VERSION,
@@ -63,11 +68,12 @@ class ShotClassifierTests(unittest.TestCase):
             )
 
     def test_official_english_and_chinese_labels_map_to_six_tags(self):
-        self.assertEqual(normalize_shot_label("wrist smash"), "smash")
-        self.assertEqual(normalize_shot_label("點扣"), "smash")
-        self.assertEqual(normalize_shot_label("defensive return lob"), "lob/lift")
-        self.assertEqual(normalize_shot_label("挑球"), "lob/lift")
-        self.assertIsNone(normalize_shot_label("推球"))
+        self.assertEqual(normalize_shot_label("wrist smash"), "wrist smash")
+        self.assertEqual(normalize_shot_label("點扣"), "wrist smash")
+        self.assertEqual(normalize_shot_label("defensive return lob"), "defensive return lob")
+        self.assertEqual(normalize_shot_label("挑球"), "lob")
+        self.assertEqual(normalize_shot_label("推球"), "push")
+        self.assertIsNone(normalize_shot_label("未知球種"))
 
     def test_shuttleset_loader_uses_area_and_attribute_fields(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -108,7 +114,7 @@ class ShotClassifierTests(unittest.TestCase):
 
             samples = load_shuttleset(Path(temp_dir))
 
-        self.assertEqual(len(samples), 1)
+        self.assertEqual(len(samples), 2)
         self.assertEqual(SHOT_CLASSES[samples[0][1]], "smash")
         self.assertEqual(samples[0][2], "sample_match")
         self.assertEqual(samples[0][0][:17].argmax(), 8)
@@ -142,7 +148,11 @@ class ShotClassifierTests(unittest.TestCase):
     def test_training_splits_by_match_and_writes_loadable_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir) / "shuttleset"
-            labels = ("殺球", "長球", "切球", "平球", "放小球", "挑球")
+            labels = (
+                "放小球", "挑球", "擋小球", "推球", "長球", "殺球",
+                "切球", "發短球", "點扣", "勾球", "過度切球", "平球",
+                "撲球", "後場抽平球", "防守回抽", "發長球", "防守回挑", "小平球",
+            )
             for match_index in range(2):
                 match_dir = root / f"match_{match_index}"
                 match_dir.mkdir(parents=True)
@@ -163,9 +173,9 @@ class ShotClassifierTests(unittest.TestCase):
                         writer.writerow(
                             {
                                 "type": label,
-                                "player_location_area": shot_index,
+                                "player_location_area": 1 + (shot_index - 1) % 16,
                                 "opponent_location_area": 8,
-                                "landing_area": 17 - shot_index,
+                                "landing_area": 16 - ((shot_index - 1) % 16),
                                 "landing_height": 1 + shot_index % 2,
                                 "backhand": shot_index % 2,
                                 "aroundhead": (shot_index + 1) % 2,
@@ -188,9 +198,9 @@ class ShotClassifierTests(unittest.TestCase):
             )
             self.assertTrue(checkpoint_path.exists())
 
-        self.assertEqual(metrics["samples"], 12)
-        self.assertEqual(metrics["training_samples"], 6)
-        self.assertEqual(metrics["validation_samples"], 6)
+        self.assertEqual(metrics["samples"], 36)
+        self.assertEqual(metrics["training_samples"], 18)
+        self.assertEqual(metrics["validation_samples"], 18)
         self.assertIn(prediction.label, SHOT_CLASSES)
 
     def test_court_meters_to_area_maps_symmetric_halves(self):
@@ -282,6 +292,47 @@ class ShotClassifierTests(unittest.TestCase):
             fps=30.0,
         )
         self.assertEqual(features_fb.landing_area, 8)
+
+    def test_3d_height_projection_and_physics_refinement(self):
+        src_pts = np.array([[0, 0], [6.1, 0], [6.1, 13.4], [0, 13.4]], dtype=np.float32)
+        dst_pts = np.array([[380, 220], [900, 220], [1100, 680], [180, 680]], dtype=np.float32)
+        H = cv2.getPerspectiveTransform(dst_pts, src_pts)
+        cam_pose = estimate_camera_pose_from_homography(H, (720, 1280))
+        self.assertIsNotNone(cam_pose)
+
+        p_ground = project_pixel_at_height((640, 300), 0.0, cam_pose, H)
+        p_air = project_pixel_at_height((640, 300), 2.0, cam_pose, H)
+        self.assertIsNotNone(p_ground)
+        self.assertIsNotNone(p_air)
+        self.assertGreater(p_air[1], p_ground[1])
+
+        raw_pred = ShotPrediction(
+            label="smash",
+            confidence=0.38,
+            probabilities={
+                "smash": 0.38,
+                "clear": 0.34,
+                "drop": 0.10,
+                "drive": 0.08,
+                "net shot": 0.05,
+                "lob/lift": 0.05,
+            },
+        )
+        upward_ball = [
+            {"Frame": i, "Visibility": 1, "X": 640, "Y": 400 - i * 12}
+            for i in range(10)
+        ]
+        refined = refine_shot_prediction(
+            prediction=raw_pred,
+            contact_frame=0,
+            next_contact_frame=30,
+            ball_records=upward_ball,
+            speed_kmh=70.0,
+            fps=30.0,
+            min_confidence=0.2,
+        )
+        self.assertEqual(refined.label, "clear")
+        self.assertLess(refined.probabilities["smash"], raw_pred.probabilities["smash"])
 
 
 if __name__ == "__main__":

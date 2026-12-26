@@ -22,7 +22,7 @@ _MODEL_LABEL_TO_TARGET = {
     "flatdrive": "drive",
     "netkeep": "net shot",
     "nettap": "net shot",
-    "lift": "lob/lift",
+    "lift": "lob",
 }
 
 

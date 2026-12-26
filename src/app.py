@@ -246,7 +246,7 @@ def main() -> None:
 
         st.divider()
         st.header("Tham số phân tích")
-        shot_confidence = st.slider("Ngưỡng tin cậy cú đánh", 0.0, 1.0, 0.35, 0.05)
+        shot_confidence = st.slider("Ngưỡng tin cậy cú đánh", 0.0, 1.0, 0.18, 0.02)
         court_detection = st.selectbox("Nhận diện sân", options=("auto", "off"), index=0)
         max_interp_gap = st.number_input("Số frame nội suy mất cầu tối đa", 0, 30, 12)
         smooth_window = st.select_slider("Cửa sổ làm mượt quỹ đạo cầu", options=(1, 3, 5, 7, 9), value=5)

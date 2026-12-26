@@ -78,7 +78,7 @@ class PretrainedLabelMappingTests(unittest.TestCase):
         lift = map_model_scores(["lift", "Silence"], [0.7, 0.3])
 
         self.assertEqual(drive.label, "drive")
-        self.assertEqual(lift.label, "lob/lift")
+        self.assertEqual(lift.label, "lob")
 
 
 if __name__ == "__main__":

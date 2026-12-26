@@ -27,8 +27,10 @@ from src.shot_classifier.pretrained_video import (
     PretrainedVideoShotClassifier,
 )
 from src.shot_classifier.shot_classifier import (
+    SHOT_CLASSES,
     ShotClassifier,
     ShotFeatures,
+    ShotPrediction,
     court_meters_to_area,
 )
 from src.shot_classifier.visualization import render_shot_video
@@ -167,11 +169,113 @@ def _load_contact_clip(
     ]
 
 
+def estimate_camera_pose_from_homography(
+    court_homography: Optional[np.ndarray],
+    frame_shape: Tuple[int, int],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Ước lượng (K, R_inv, C_world) từ 4 góc sân chuẩn để chiếu tia 3D ở độ cao Z > 0."""
+    if court_homography is None:
+        return None
+    try:
+        inv_H = np.linalg.inv(court_homography)
+    except np.linalg.LinAlgError:
+        return None
+
+    h, w = frame_shape[:2]
+    corners_3d = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [6.10, 0.0, 0.0],
+            [6.10, 13.40, 0.0],
+            [0.0, 13.40, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    corners_2d = cv2.perspectiveTransform(
+        corners_3d[:, :2].reshape(1, -1, 2).astype(np.float32),
+        inv_H,
+    )[0].astype(np.float64)
+    if not np.isfinite(corners_2d).all():
+        return None
+
+    focal = float(max(w, h))
+    K = np.array(
+        [[focal, 0.0, w / 2.0], [0.0, focal, h / 2.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    ok, rvec, tvec = cv2.solvePnP(
+        corners_3d,
+        corners_2d,
+        K,
+        None,
+        flags=cv2.SOLVEPNP_IPPE,
+    )
+    if not ok:
+        return None
+    R, _ = cv2.Rodrigues(rvec)
+    R_inv = R.T
+    C_world = (-R_inv @ tvec).reshape(3)
+    if not (np.isfinite(R_inv).all() and np.isfinite(C_world).all()):
+        return None
+    return np.linalg.inv(K), R_inv, C_world
+
+
+def project_pixel_at_height(
+    point: Sequence[float],
+    height_m: float,
+    camera_pose: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]],
+    court_homography: Optional[np.ndarray],
+) -> Optional[Tuple[float, float]]:
+    """Chiếu điểm ảnh (u, v) lên mặt phẳng độ cao Z = height_m (mét) trên sân."""
+    px, py = float(point[0]), float(point[1])
+    if not (np.isfinite(px) and np.isfinite(py)):
+        return None
+
+    if camera_pose is not None and height_m > 0.0:
+        K_inv, R_inv, C_world = camera_pose
+        ray_world = R_inv @ (K_inv @ np.array([px, py, 1.0], dtype=np.float64))
+        if abs(ray_world[2]) > 1e-6:
+            z_target = -float(height_m) if C_world[2] < 0 else float(height_m)
+            s = (z_target - float(C_world[2])) / float(ray_world[2])
+            if s > 0:
+                wx = float(C_world[0] + s * ray_world[0])
+                wy = float(C_world[1] + s * ray_world[1])
+                if np.isfinite(wx) and np.isfinite(wy):
+                    return wx, wy
+
+    if court_homography is not None:
+        mapped = cv2.perspectiveTransform(
+            np.array([[[px, py]]], dtype=np.float32),
+            court_homography,
+        )[0, 0]
+        if np.isfinite(mapped).all():
+            return float(mapped[0]), float(mapped[1])
+    return None
+
+
+def _estimate_shuttle_height_meters(
+    hitter: Optional[Dict[str, Any]],
+    default_height_m: float = 1.2,
+) -> float:
+    """Ước lượng độ cao vợt chạm cầu (mét) từ tỉ lệ cổ tay so với chiều cao VĐV."""
+    if not hitter or not hitter.get("wrists") or not hitter.get("feet_pos"):
+        return default_height_m
+    body_h = float(hitter.get("body_height", 0.0))
+    if body_h < 20.0:
+        return default_height_m
+    feet_y = float(hitter["feet_pos"][1])
+    wrist_y = min(float(w[1]) for w in hitter["wrists"])
+    ratio = (feet_y - wrist_y) / body_h
+    return float(np.clip(ratio * 1.75, 0.3, 2.8))
+
+
 def _pixel_to_court_area(
     point: Optional[Sequence[float]],
     side: Optional[str],
     court_homography: Optional[np.ndarray],
     frame_shape: Tuple[int, int],
+    height_m: float = 0.0,
+    camera_pose: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Optional[int]:
     if point is None or len(point) != 2:
         return None
@@ -179,11 +283,15 @@ def _pixel_to_court_area(
     if not (np.isfinite(px) and np.isfinite(py)):
         return None
     if court_homography is not None:
-        mapped = cv2.perspectiveTransform(
-            np.array([[[px, py]]], dtype=np.float32),
-            court_homography,
-        )[0, 0]
-        return court_meters_to_area(float(mapped[0]), float(mapped[1]), side=side)
+        mapped = project_pixel_at_height(
+            (px, py),
+            height_m=height_m,
+            camera_pose=camera_pose,
+            court_homography=court_homography,
+        )
+        if mapped is None:
+            return None
+        return court_meters_to_area(mapped[0], mapped[1], side=side)
 
     # Fallback thô theo tỉ lệ khung hình khi không có homography sân
     height, width = frame_shape
@@ -276,6 +384,88 @@ def estimate_shot_speed_kmh(
     return speed_kmh
 
 
+def refine_shot_prediction(
+    prediction: ShotPrediction,
+    contact_frame: int,
+    next_contact_frame: Optional[int],
+    ball_records: Sequence[Dict[str, Any]],
+    speed_kmh: Optional[float],
+    fps: float,
+    min_confidence: float = 0.0,
+) -> ShotPrediction:
+    """
+    Tinh chỉnh xác suất các lớp cú đánh dựa trên góc phóng và độ cong quỹ đạo cầu.
+    """
+    if not prediction.probabilities or fps <= 0:
+        return prediction
+
+    end_frame = (
+        min(len(ball_records) - 1, next_contact_frame - 1)
+        if next_contact_frame is not None and next_contact_frame > contact_frame
+        else min(len(ball_records) - 1, contact_frame + max(10, int(round(fps * 1.2))))
+    )
+    pts: List[Tuple[int, float, float]] = []
+    for idx in range(max(0, contact_frame), end_frame + 1):
+        rec = ball_records[idx]
+        if rec.get("Visibility", 0):
+            pts.append((idx, float(rec["X"]), float(rec["Y"])))
+
+    if len(pts) < 3:
+        return prediction
+
+    # 1. Góc phóng ban đầu (độ): > 0 là bay lên, ~ 0 là bay ngang, < 0 là chúi xuống
+    init_pts = pts[: min(6, len(pts))]
+    dx = init_pts[-1][1] - init_pts[0][1]
+    dy = init_pts[-1][2] - init_pts[0][2]
+    launch_angle_deg = float(np.degrees(np.arctan2(-dy, max(1.0, abs(dx)))))
+
+    # 2. Độ cong vồng của quỹ đạo so với đường thẳng nối điểm đầu và điểm cuối
+    p_start = np.array([pts[0][1], pts[0][2]], dtype=np.float64)
+    p_end = np.array([pts[-1][1], pts[-1][2]], dtype=np.float64)
+    chord_len = max(1.0, float(np.linalg.norm(p_end - p_start)))
+    max_above = 0.0
+    for _, px, py in pts[1:-1]:
+        t = (px - p_start[0]) / (p_end[0] - p_start[0]) if abs(p_end[0] - p_start[0]) > 1.0 else 0.5
+        t = float(np.clip(t, 0.0, 1.0))
+        line_y = p_start[1] + t * (p_end[1] - p_start[1])
+        # Trên ảnh, y nhỏ hơn nghĩa là cầu bay cao hơn
+        max_above = max(max_above, line_y - py)
+    arc_height_ratio = max_above / chord_len
+
+    weights = dict(prediction.probabilities)
+
+    def _boost(labels: Sequence[str], factor: float) -> None:
+        for lb in labels:
+            if lb in weights:
+                weights[lb] *= factor
+
+    # Quỹ đạo vồng cao / góc phóng hướng lên rõ rệt
+    if launch_angle_deg >= 25.0 or arc_height_ratio >= 0.14:
+        _boost(("clear", "lob", "defensive return lob", "long service"), 2.80)
+        _boost(("smash", "wrist smash", "rush", "net shot", "return net"), 0.20)
+    # Quỹ đạo chúi xuống rõ rệt
+    elif launch_angle_deg <= -12.0:
+        _boost(("smash", "wrist smash", "rush", "drop", "passive drop"), 2.60)
+        _boost(("clear", "lob", "defensive return lob"), 0.20)
+    # Quỹ đạo phẳng, ít vồng
+    elif -12.0 < launch_angle_deg < 15.0 and arc_height_ratio < 0.08:
+        _boost(("drive", "back-court drive", "defensive return drive", "driven flight", "push"), 2.50)
+        _boost(("clear", "lob", "defensive return lob"), 0.30)
+
+    total = sum(weights.values())
+    if total <= 0:
+        return prediction
+    probs = {k: float(v / total) for k, v in weights.items()}
+    best_label = max(probs, key=probs.__getitem__)
+    best_conf = probs[best_label]
+    return ShotPrediction(
+        label=best_label if best_conf >= min_confidence else None,
+        confidence=best_conf,
+        probabilities=probs,
+        other_probability=prediction.other_probability,
+    )
+
+
 def _build_shuttleset_features(
     candidate: ContactCandidate,
     next_contact_frame: Optional[int],
@@ -305,6 +495,12 @@ def _build_shuttleset_features(
     )
 
     # Tìm điểm rơi của cầu ở cuối quỹ đạo trên phần sân đối thủ trước pha chạm tiếp theo
+    camera_pose = estimate_camera_pose_from_homography(court_homography, frame_shape)
+    landing_height_m = 0.35
+    if next_contact_frame is not None:
+        next_opp = _nearest_pose_frame(pose_records, next_contact_frame, opponent_side)
+        landing_height_m = _estimate_shuttle_height_meters(next_opp, default_height_m=1.1)
+
     search_end = (
         min(len(ball_records) - 1, next_contact_frame - 1)
         if next_contact_frame is not None
@@ -320,6 +516,8 @@ def _build_shuttleset_features(
             opponent_side,
             court_homography,
             frame_shape,
+            height_m=landing_height_m,
+            camera_pose=camera_pose,
         )
         if candidate_area is not None:
             landing_area = candidate_area
@@ -358,7 +556,7 @@ def recognize_video(
     shot_weights: Path = Path("weights/shot_classifier.pt"),
     shot_model_id: str = DEFAULT_MODEL_ID,
     shot_model_revision: str = DEFAULT_MODEL_REVISION,
-    shot_confidence: float = 0.35,
+    shot_confidence: float = 0.18,
     pose_model_path: Path = Path("weights/yolov8n-pose.pt"),
     pose_device: Optional[str] = None,
     ball_backend: str = "tracknetv3",
@@ -447,7 +645,7 @@ def recognize_video(
                 )
                 prediction = shuttleset_clf.predict(
                     features,
-                    min_confidence=shot_confidence,
+                    min_confidence=0.0,
                 )
                 speed_kmh = estimate_shot_speed_kmh(
                     candidate.frame,
@@ -455,6 +653,15 @@ def recognize_video(
                     ball_records,
                     court_homography,
                     fps,
+                )
+                prediction = refine_shot_prediction(
+                    prediction=prediction,
+                    contact_frame=candidate.frame,
+                    next_contact_frame=next_frame,
+                    ball_records=ball_records,
+                    speed_kmh=speed_kmh,
+                    fps=fps,
+                    min_confidence=shot_confidence,
                 )
                 events.append(
                     {
@@ -582,7 +789,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--shot-model", default=DEFAULT_MODEL_ID)
     parser.add_argument("--shot-model-revision", default=DEFAULT_MODEL_REVISION)
-    parser.add_argument("--shot-confidence", type=float, default=0.35)
+    parser.add_argument("--shot-confidence", type=float, default=0.18)
     parser.add_argument(
         "--pose-model",
         type=Path,

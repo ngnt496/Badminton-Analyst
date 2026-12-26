@@ -36,6 +36,7 @@ from src.shot_classifier.recognize_video import (
     _player_hands,
     _read_video_metadata,
     estimate_shot_speed_kmh,
+    refine_shot_prediction,
 )
 from src.shot_classifier.shot_classifier import ShotClassifier
 from src.shot_classifier.visualization import draw_shot_table
@@ -280,7 +281,7 @@ def analyze_video(
     video_path: Path,
     output_dir: Path = Path("output"),
     shot_weights: Path = Path("weights/shot_classifier.pt"),
-    shot_confidence: float = 0.35,
+    shot_confidence: float = 0.18,
     pose_model_path: Path = Path("weights/yolov8n-pose.pt"),
     pose_device: Optional[str] = None,
     ball_backend: str = "tracknetv3",
@@ -385,13 +386,22 @@ def analyze_video(
             frame_shape=(height, width),
             fps=fps,
         )
-        prediction = classifier.predict(features, min_confidence=shot_confidence)
+        prediction = classifier.predict(features, min_confidence=0.0)
         speed_kmh = estimate_shot_speed_kmh(
             candidate.frame,
             next_frame,
             ball_records,
             court_homography,
             fps,
+        )
+        prediction = refine_shot_prediction(
+            prediction=prediction,
+            contact_frame=candidate.frame,
+            next_contact_frame=next_frame,
+            ball_records=ball_records,
+            speed_kmh=speed_kmh,
+            fps=fps,
+            min_confidence=shot_confidence,
         )
         events.append({
             "contact_frame": candidate.frame,
@@ -505,7 +515,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--video", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--shot-weights", type=Path, default=Path("weights/shot_classifier.pt"))
-    parser.add_argument("--shot-confidence", type=float, default=0.35)
+    parser.add_argument("--shot-confidence", type=float, default=0.18)
     parser.add_argument("--pose-model", type=Path, default=Path("weights/yolov8n-pose.pt"))
     parser.add_argument("--pose-device", default=None)
     parser.add_argument("--ball-backend", choices=("tracknetv3", "attention"), default="tracknetv3")

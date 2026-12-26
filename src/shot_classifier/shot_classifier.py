@@ -8,7 +8,26 @@ import numpy as np
 import torch
 from torch import nn
 
-SHOT_CLASSES = ("smash", "clear", "drop", "drive", "net shot", "lob/lift")
+SHOT_CLASSES = (
+    "net shot",
+    "lob",
+    "return net",
+    "push",
+    "clear",
+    "smash",
+    "drop",
+    "short service",
+    "wrist smash",
+    "cross-court net shot",
+    "passive drop",
+    "drive",
+    "rush",
+    "back-court drive",
+    "defensive return drive",
+    "long service",
+    "defensive return lob",
+    "driven flight",
+)
 FEATURE_SIZE = 60
 CHECKPOINT_FORMAT_VERSION = 1
 
