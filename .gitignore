@@ -4,8 +4,10 @@ Dataset
 Dataset_frames
 weights
 output
+report
 checkpoints
 *.rar
 *.zip
 __pycache__
 *.pyc
+
