@@ -68,11 +68,12 @@ class ShotClassifierTests(unittest.TestCase):
             )
 
     def test_official_english_and_chinese_labels_map_to_six_tags(self):
-        self.assertEqual(normalize_shot_label("wrist smash"), "wrist smash")
-        self.assertEqual(normalize_shot_label("點扣"), "wrist smash")
-        self.assertEqual(normalize_shot_label("defensive return lob"), "defensive return lob")
+        self.assertEqual(normalize_shot_label("wrist smash"), "smash")
+        self.assertEqual(normalize_shot_label("點扣"), "smash")
+        self.assertEqual(normalize_shot_label("defensive return lob"), "lob")
         self.assertEqual(normalize_shot_label("挑球"), "lob")
-        self.assertEqual(normalize_shot_label("推球"), "push")
+        self.assertEqual(normalize_shot_label("推球"), "net shot")
+        self.assertEqual(normalize_shot_label("發短球"), "service")
         self.assertIsNone(normalize_shot_label("未知球種"))
 
     def test_shuttleset_loader_uses_area_and_attribute_fields(self):
@@ -148,11 +149,7 @@ class ShotClassifierTests(unittest.TestCase):
     def test_training_splits_by_match_and_writes_loadable_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir) / "shuttleset"
-            labels = (
-                "放小球", "挑球", "擋小球", "推球", "長球", "殺球",
-                "切球", "發短球", "點扣", "勾球", "過度切球", "平球",
-                "撲球", "後場抽平球", "防守回抽", "發長球", "防守回挑", "小平球",
-            )
+            labels = ("發短球", "殺球", "長球", "切球", "平球", "放小球", "挑球")
             for match_index in range(2):
                 match_dir = root / f"match_{match_index}"
                 match_dir.mkdir(parents=True)
@@ -198,9 +195,9 @@ class ShotClassifierTests(unittest.TestCase):
             )
             self.assertTrue(checkpoint_path.exists())
 
-        self.assertEqual(metrics["samples"], 36)
-        self.assertEqual(metrics["training_samples"], 18)
-        self.assertEqual(metrics["validation_samples"], 18)
+        self.assertEqual(metrics["samples"], 14)
+        self.assertEqual(metrics["training_samples"], 7)
+        self.assertEqual(metrics["validation_samples"], 7)
         self.assertIn(prediction.label, SHOT_CLASSES)
 
     def test_court_meters_to_area_maps_symmetric_halves(self):

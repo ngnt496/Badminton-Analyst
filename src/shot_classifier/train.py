@@ -26,45 +26,45 @@ from src.shot_classifier.shot_classifier import (
 )
 
 ENGLISH_LABELS = {
-    "net shot": "net shot",
-    "lob": "lob",
-    "return net": "return net",
-    "push": "push",
-    "clear": "clear",
+    "short service": "service",
+    "long service": "service",
     "smash": "smash",
+    "wrist smash": "smash",
+    "rush": "smash",
+    "clear": "clear",
     "drop": "drop",
-    "short service": "short service",
-    "wrist smash": "wrist smash",
-    "cross-court net shot": "cross-court net shot",
-    "passive drop": "passive drop",
+    "passive drop": "drop",
     "drive": "drive",
-    "rush": "rush",
-    "back-court drive": "back-court drive",
-    "defensive return drive": "defensive return drive",
-    "long service": "long service",
-    "defensive return lob": "defensive return lob",
-    "driven flight": "driven flight",
+    "driven flight": "drive",
+    "back-court drive": "drive",
+    "defensive return drive": "drive",
+    "net shot": "net shot",
+    "return net": "net shot",
+    "cross-court net shot": "net shot",
+    "push": "net shot",
+    "lob": "lob",
+    "defensive return lob": "lob",
 }
 
 CHINESE_LABELS = {
-    "放小球": "net shot",
-    "挑球": "lob",
-    "擋小球": "return net",
-    "推球": "push",
-    "長球": "clear",
+    "發短球": "service",
+    "發長球": "service",
     "殺球": "smash",
+    "點扣": "smash",
+    "撲球": "smash",
+    "長球": "clear",
     "切球": "drop",
-    "發短球": "short service",
-    "點扣": "wrist smash",
-    "勾球": "cross-court net shot",
-    "過度切球": "passive drop",
+    "過度切球": "drop",
     "平球": "drive",
-    "撲球": "rush",
-    "後場抽平球": "back-court drive",
-    "防守回抽": "defensive return drive",
-    "發長球": "long service",
-    "防守回挑": "defensive return lob",
-    "小平球": "driven flight",
+    "小平球": "drive",
+    "後場抽平球": "drive",
+    "防守回抽": "drive",
+    "放小球": "net shot",
+    "擋小球": "net shot",
+    "勾球": "net shot",
+    "推球": "net shot",
+    "挑球": "lob",
+    "防守回挑": "lob",
 }
 
 AREA_COLUMNS = (
@@ -111,6 +111,15 @@ def _features_from_row(
     file_path: Path,
     row_number: int,
 ) -> ShotFeatures:
+    ball_round_raw = (row.get("ball_round") or "").strip()
+    is_serve: Optional[int] = None
+    if ball_round_raw:
+        try:
+            round_num = float(ball_round_raw)
+            if np.isfinite(round_num) and round_num.is_integer():
+                is_serve = 1 if int(round_num) == 1 else 0
+        except ValueError:
+            is_serve = None
     return ShotFeatures(
         player_area=_parse_optional_integer(
             row.get(AREA_COLUMNS[0]), tuple(range(1, 17)),
@@ -136,6 +145,11 @@ def _features_from_row(
             row.get("aroundhead"), (0, 1),
             "aroundhead", file_path, row_number
         ),
+        hit_height=_parse_optional_integer(
+            row.get("hit_height"), (1, 2),
+            "hit_height", file_path, row_number
+        ),
+        is_serve=is_serve,
     )
 
 
@@ -231,17 +245,23 @@ def _evaluate(
 def train(
     dataset_root: Path,
     output_path: Path,
-    epochs: int = 50,
-    batch_size: int = 256,
-    learning_rate: float = 0.001,
+    epochs: int = 40,
+    batch_size: int = 512,
+    learning_rate: float = 0.002,
     validation_fraction: float = 0.2,
     seed: int = 42,
     device_name: str = "auto",
+    class_weight_mode: str = "sqrt",
+    select_metric: str = "accuracy",
 ) -> Dict[str, object]:
     if epochs < 1 or batch_size < 1 or learning_rate <= 0:
         raise ValueError("epochs, batch_size và learning_rate phải dương")
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction phải nằm giữa 0 và 1")
+    if class_weight_mode not in ("none", "sqrt", "inv"):
+        raise ValueError("class_weight_mode phải là 'none', 'sqrt' hoặc 'inv'")
+    if select_metric not in ("accuracy", "balanced_accuracy"):
+        raise ValueError("select_metric phải là 'accuracy' hoặc 'balanced_accuracy'")
 
     random.seed(seed)
     np.random.seed(seed)
@@ -292,14 +312,21 @@ def train(
     )
 
     model = ShotClassifierNetwork().to(device)
-    class_weights = len(training_labels) / (
-        len(SHOT_CLASSES) * class_counts.astype(np.float32)
-    )
-    criterion = nn.CrossEntropyLoss(
-        weight=torch.tensor(class_weights, dtype=torch.float32, device=device)
-    )
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    if class_weight_mode == "none":
+        loss_weight = None
+    else:
+        raw_weights = len(training_labels) / (
+            len(SHOT_CLASSES) * class_counts.astype(np.float32)
+        )
+        if class_weight_mode == "sqrt":
+            raw_weights = np.sqrt(raw_weights)
+        loss_weight = torch.tensor(raw_weights, dtype=torch.float32, device=device)
 
+    criterion = nn.CrossEntropyLoss(weight=loss_weight)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
+    best_selection_score = -1.0
     best_balanced_accuracy = -1.0
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_accuracy = 0.0
@@ -313,13 +340,16 @@ def train(
             loss = criterion(model(features), labels)
             loss.backward()
             optimizer.step()
+        scheduler.step()
 
         accuracy, balanced_accuracy, support = _evaluate(
             model,
             validation_loader,
             device,
         )
-        if balanced_accuracy > best_balanced_accuracy:
+        selection_score = accuracy if select_metric == "accuracy" else balanced_accuracy
+        if selection_score > best_selection_score:
+            best_selection_score = selection_score
             best_balanced_accuracy = balanced_accuracy
             best_accuracy = accuracy
             best_support = support
@@ -366,12 +396,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=Path,
         default=Path("weights/shot_classifier.pt"),
     )
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--learning-rate", type=float, default=0.001)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--learning-rate", type=float, default=0.002)
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--class-weight", choices=("none", "sqrt", "inv"), default="sqrt")
+    parser.add_argument("--select-metric", choices=("accuracy", "balanced_accuracy"), default="accuracy")
     return parser.parse_args(argv)
 
 
@@ -386,6 +418,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validation_fraction=args.validation_fraction,
         seed=args.seed,
         device_name=args.device,
+        class_weight_mode=args.class_weight,
+        select_metric=args.select_metric,
     )
     for name, value in metrics.items():
         print(f"{name}: {value}")

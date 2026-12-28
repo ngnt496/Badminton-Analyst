@@ -9,27 +9,16 @@ import torch
 from torch import nn
 
 SHOT_CLASSES = (
+    "service",
+    "smash",
+    "clear",
+    "drop",
+    "drive",
     "net shot",
     "lob",
-    "return net",
-    "push",
-    "clear",
-    "smash",
-    "drop",
-    "short service",
-    "wrist smash",
-    "cross-court net shot",
-    "passive drop",
-    "drive",
-    "rush",
-    "back-court drive",
-    "defensive return drive",
-    "long service",
-    "defensive return lob",
-    "driven flight",
 )
-FEATURE_SIZE = 60
-CHECKPOINT_FORMAT_VERSION = 1
+FEATURE_SIZE = 66
+CHECKPOINT_FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -42,6 +31,8 @@ class ShotFeatures:
     landing_height: Optional[int] = None
     backhand: Optional[Union[bool, int]] = None
     aroundhead: Optional[Union[bool, int]] = None
+    hit_height: Optional[int] = None
+    is_serve: Optional[Union[bool, int]] = None
 
 
 @dataclass(frozen=True)
@@ -56,12 +47,15 @@ class ShotClassifierNetwork(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(FEATURE_SIZE, 64),
+            nn.Linear(FEATURE_SIZE, 128),
+            nn.BatchNorm1d(128),
             nn.ReLU(),
             nn.Dropout(p=0.15),
-            nn.Linear(64, 32),
+            nn.Linear(128, 64),
+            nn.BatchNorm1d(64),
             nn.ReLU(),
-            nn.Linear(32, len(SHOT_CLASSES)),
+            nn.Dropout(p=0.15),
+            nn.Linear(64, len(SHOT_CLASSES)),
         )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
@@ -102,6 +96,8 @@ def encode_features(features: ShotFeatures) -> np.ndarray:
         ("landing_height", features.landing_height, (1, 2)),
         ("backhand", features.backhand, (0, 1)),
         ("aroundhead", features.aroundhead, (0, 1)),
+        ("hit_height", features.hit_height, (1, 2)),
+        ("is_serve", features.is_serve, (0, 1)),
     ):
         category = _category_index(value, allowed, name)
         category_index = 0 if value is None else allowed.index(category) + 1

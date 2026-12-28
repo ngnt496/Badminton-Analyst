@@ -281,7 +281,7 @@ def analyze_video(
     video_path: Path,
     output_dir: Path = Path("output"),
     shot_weights: Path = Path("weights/shot_classifier.pt"),
-    shot_confidence: float = 0.18,
+    shot_confidence: float = 0.30,
     pose_model_path: Path = Path("weights/yolov8n-pose.pt"),
     pose_device: Optional[str] = None,
     ball_backend: str = "tracknetv3",
@@ -385,6 +385,7 @@ def analyze_video(
             court_homography=court_homography,
             frame_shape=(height, width),
             fps=fps,
+            is_serve=1 if idx == 0 else 0,
         )
         prediction = classifier.predict(features, min_confidence=0.0)
         speed_kmh = estimate_shot_speed_kmh(
@@ -515,7 +516,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--video", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--shot-weights", type=Path, default=Path("weights/shot_classifier.pt"))
-    parser.add_argument("--shot-confidence", type=float, default=0.18)
+    parser.add_argument("--shot-confidence", type=float, default=0.30)
     parser.add_argument("--pose-model", type=Path, default=Path("weights/yolov8n-pose.pt"))
     parser.add_argument("--pose-device", default=None)
     parser.add_argument("--ball-backend", choices=("tracknetv3", "attention"), default="tracknetv3")

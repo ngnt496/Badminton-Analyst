@@ -441,16 +441,16 @@ def refine_shot_prediction(
 
     # Quỹ đạo vồng cao / góc phóng hướng lên rõ rệt
     if launch_angle_deg >= 25.0 or arc_height_ratio >= 0.14:
-        _boost(("clear", "lob", "defensive return lob", "long service"), 2.80)
-        _boost(("smash", "wrist smash", "rush", "net shot", "return net"), 0.20)
+        _boost(("clear", "lob"), 2.80)
+        _boost(("smash", "net shot"), 0.20)
     # Quỹ đạo chúi xuống rõ rệt
     elif launch_angle_deg <= -12.0:
-        _boost(("smash", "wrist smash", "rush", "drop", "passive drop"), 2.60)
-        _boost(("clear", "lob", "defensive return lob"), 0.20)
+        _boost(("smash", "drop"), 2.60)
+        _boost(("clear", "lob"), 0.20)
     # Quỹ đạo phẳng, ít vồng
     elif -12.0 < launch_angle_deg < 15.0 and arc_height_ratio < 0.08:
-        _boost(("drive", "back-court drive", "defensive return drive", "driven flight", "push"), 2.50)
-        _boost(("clear", "lob", "defensive return lob"), 0.30)
+        _boost(("drive",), 2.50)
+        _boost(("clear", "lob"), 0.30)
 
     total = sum(weights.values())
     if total <= 0:
@@ -474,6 +474,7 @@ def _build_shuttleset_features(
     court_homography: Optional[np.ndarray],
     frame_shape: Tuple[int, int],
     fps: float,
+    is_serve: Optional[int] = None,
 ) -> ShotFeatures:
     player_side = candidate.player_side or "bottom"
     opponent_side = "bottom" if player_side == "top" else "top"
@@ -536,16 +537,17 @@ def _build_shuttleset_features(
             )
 
     # Ước lượng độ cao tiếp xúc (1 = đánh cao/trên vai, 2 = đánh thấp/dưới vai)
-    landing_height: Optional[int] = None
+    hit_height: Optional[int] = None
     if hitter and hitter.get("shoulder_y") is not None and hitter.get("wrists"):
         min_wrist_y = min(float(w[1]) for w in hitter["wrists"])
-        landing_height = 1 if min_wrist_y <= float(hitter["shoulder_y"]) else 2
+        hit_height = 1 if min_wrist_y <= float(hitter["shoulder_y"]) else 2
 
     return ShotFeatures(
         player_area=player_area,
         opponent_area=opponent_area,
         landing_area=landing_area,
-        landing_height=landing_height,
+        hit_height=hit_height,
+        is_serve=is_serve,
     )
 
 
@@ -556,7 +558,7 @@ def recognize_video(
     shot_weights: Path = Path("weights/shot_classifier.pt"),
     shot_model_id: str = DEFAULT_MODEL_ID,
     shot_model_revision: str = DEFAULT_MODEL_REVISION,
-    shot_confidence: float = 0.18,
+    shot_confidence: float = 0.30,
     pose_model_path: Path = Path("weights/yolov8n-pose.pt"),
     pose_device: Optional[str] = None,
     ball_backend: str = "tracknetv3",
@@ -642,6 +644,7 @@ def recognize_video(
                     court_homography=court_homography,
                     frame_shape=(height, width),
                     fps=fps,
+                    is_serve=1 if idx == 0 else 0,
                 )
                 prediction = shuttleset_clf.predict(
                     features,
@@ -789,7 +792,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--shot-model", default=DEFAULT_MODEL_ID)
     parser.add_argument("--shot-model-revision", default=DEFAULT_MODEL_REVISION)
-    parser.add_argument("--shot-confidence", type=float, default=0.18)
+    parser.add_argument("--shot-confidence", type=float, default=0.30)
     parser.add_argument(
         "--pose-model",
         type=Path,
